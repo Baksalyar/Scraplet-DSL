@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: 1.8.4
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Bind Poetry to matrix Python
+        run: poetry env use python
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'poetry.lock') }}
+          restore-keys: |
+            venv-${{ runner.os }}-${{ matrix.python-version }}-
+
+      - name: Install dependencies
+        run: poetry install --no-interaction
+
+      - name: Ruff format check
+        run: poetry run ruff format --check .
+
+      - name: Ruff lint
+        run: poetry run ruff check .
+
+      - name: Run tests
+        run: poetry run pytest
+
+      - name: Build artifacts
+        run: poetry build
+
+      - name: Smoke test installed wheel
+        run: |
+          python -m venv .smoke-venv
+          .smoke-venv/bin/pip install dist/*.whl
+          .smoke-venv/bin/python -c "import scraplet_dsl; print(scraplet_dsl.__all__)"
+          .smoke-venv/bin/python -c "from importlib.resources import files; assert files('scraplet_dsl').joinpath('py.typed').is_file()"
+          .smoke-venv/bin/python -c "from scraplet_dsl import ScriptEngine, load_adapter_bundle; bundle = load_adapter_bundle({'schema_version': 1, 'adapters': [{'name': 'smoke', 'url_triggers': {'domains': ['example.com']}, 'steps': [{'type': 'output', 'output': {'ok': 'yes'}}]}]}); result = ScriptEngine().resolve(bundle.adapters[0], 'https://example.com'); assert result.output == {'ok': 'yes'}"
