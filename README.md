@@ -4,7 +4,7 @@ Scraplet DSL is a safe, data-driven adapter engine for resolving URLs into struc
 
 It is designed as a reusable package that can be embedded in other applications (news readers, crawlers, ETL tools, feed resolvers).
 
-![Scraplet DSL](scraplet_dsl_512.png)
+![Scraplet DSL](https://raw.githubusercontent.com/Baksalyar/Scraplet-DSL/main/scraplet_dsl_512.png)
 
 ## Features
 
