@@ -83,22 +83,41 @@ def test_httpx_fetcher_allows_host_in_allowlist_subdomain() -> None:
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
-        result = HttpxFetcher(allow_domains=("allowed.example",)).fetch(
-            "https://api.allowed.example/"
-        )
+        result = HttpxFetcher(
+            allow_domains=("allowed.example",),
+            block_private_networks=False,
+        ).fetch("https://api.allowed.example/")
     assert result.body == "ok"
 
 
-def test_httpx_fetcher_private_network_blocking_is_opt_in() -> None:
+def test_httpx_fetcher_private_network_blocking_is_enabled_by_default() -> None:
     mock_response = _make_response(status=200, body=b"ok", url="http://127.0.0.1/")
 
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
 
-        result = HttpxFetcher().fetch("http://127.0.0.1/")
+        with pytest.raises(httpx.HTTPError, match="private or local network"):
+            HttpxFetcher().fetch("http://127.0.0.1/")
+
+        mock_client.send.assert_not_called()
+
+
+def test_httpx_fetcher_private_network_blocking_can_be_disabled() -> None:
+    mock_response = _make_response(status=200, body=b"ok", url="http://127.0.0.1/")
+
+    with patch("httpx.Client") as mock_client_class:
+        mock_client = mock_client_class.return_value.__enter__.return_value
+        mock_client.send.return_value = mock_response
+
+        result = HttpxFetcher(block_private_networks=False).fetch("http://127.0.0.1/")
 
     assert result.body == "ok"
+
+
+def test_httpx_fetcher_warns_when_domain_allowlist_is_unset() -> None:
+    with pytest.warns(UserWarning, match=r"allows all public http\(s\) hosts"):
+        HttpxFetcher()
 
 
 def test_httpx_fetcher_blocks_private_ip_literal_before_request() -> None:
@@ -168,7 +187,10 @@ def test_httpx_fetcher_validates_every_redirect_target() -> None:
             AssertionError("second request must not be issued"),
         ]
         with pytest.raises(httpx.HTTPError, match="domain not allowed"):
-            HttpxFetcher(allow_domains=("allowed.example",)).fetch("https://allowed.example/start")
+            HttpxFetcher(
+                allow_domains=("allowed.example",),
+                block_private_networks=False,
+            ).fetch("https://allowed.example/start")
         # Only the initial request was actually sent.
         assert mock_client.send.call_count == 1
 

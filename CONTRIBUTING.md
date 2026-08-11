@@ -32,3 +32,14 @@ Use concise Conventional Commit-style messages for public history:
 
 Keep each commit focused on one logical change. Before submitting, give the diff
 a quick pass for environment-specific or generated files.
+
+## Verification
+
+Run the same checks used by CI before submitting a change:
+
+```bash
+poetry run ruff format --check .
+poetry run ruff check .
+poetry run pytest
+poetry build
+```

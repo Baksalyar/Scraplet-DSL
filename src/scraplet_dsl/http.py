@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
@@ -35,9 +36,16 @@ class HttpxFetcher:
         max_bytes: int = 2_000_000,
         max_redirects: int = 5,
         allow_domains: tuple[str, ...] | None = None,
-        block_private_networks: bool = False,
+        block_private_networks: bool = True,
         headers: Mapping[str, str] | None = None,
     ) -> None:
+        if allow_domains is None:
+            warnings.warn(
+                "HttpxFetcher allows all public http(s) hosts when allow_domains is unset; "
+                "configure allow_domains to restrict egress",
+                UserWarning,
+                stacklevel=2,
+            )
         self._timeout = timeout
         self._max_bytes = max_bytes
         self._max_redirects = max_redirects

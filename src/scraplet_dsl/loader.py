@@ -173,7 +173,13 @@ def _parse_step(raw: object, adapter_name: str) -> Step:
                 save_final_url_as=_coerce_optional_str(
                     raw.get("save_final_url_as"), "fetch.save_final_url_as"
                 ),
-                retry=_coerce_int(raw.get("retry"), "fetch.retry", default=0, min_value=0),
+                retry=_coerce_int(
+                    raw.get("retry"),
+                    "fetch.retry",
+                    default=0,
+                    min_value=0,
+                    max_value=10,
+                ),
                 timeout=_coerce_float(
                     raw.get("timeout"),
                     "fetch.timeout",
@@ -342,7 +348,14 @@ def _is_plain_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _coerce_int(value: object, name: str, *, default: int, min_value: int | None = None) -> int:
+def _coerce_int(
+    value: object,
+    name: str,
+    *,
+    default: int,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
     if value is None:
         result = default
     elif _is_plain_int(value):
@@ -351,6 +364,8 @@ def _coerce_int(value: object, name: str, *, default: int, min_value: int | None
         raise ScriptValidationError(f"{name} must be an int")
     if min_value is not None and result < min_value:
         raise ScriptValidationError(f"{name} must be >= {min_value}")
+    if max_value is not None and result > max_value:
+        raise ScriptValidationError(f"{name} must be <= {max_value}")
     return result
 
 

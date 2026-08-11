@@ -411,6 +411,7 @@ def test_loader_rejects_bool_priority() -> None:
     [
         (_fetch_step(retry=True), r"fetch\.retry must be (an int|>= 0)"),
         (_fetch_step(retry=-1), r"fetch\.retry must be (an int|>= 0)"),
+        (_fetch_step(retry=11), r"fetch\.retry must be <= 10"),
         (_fetch_step(retry_backoff=True), "fetch.retry_backoff must be a number"),
         (_fetch_step(retry_backoff=-1), "fetch.retry_backoff must be >= 0"),
         (_fetch_step(timeout=True), "fetch.timeout must be a number"),
@@ -424,6 +425,12 @@ def test_loader_rejects_invalid_fetch_numeric_options(
 ) -> None:
     with pytest.raises(Exception, match=expected):
         load_adapter_bundle(_bundle_with_step(step))
+
+
+def test_loader_accepts_fetch_retry_ceiling() -> None:
+    bundle = load_adapter_bundle(_bundle_with_step(_fetch_step(retry=10)))
+
+    assert bundle.adapters[0].steps[0].retry == 10
 
 
 @pytest.mark.parametrize("value", [True, -1])

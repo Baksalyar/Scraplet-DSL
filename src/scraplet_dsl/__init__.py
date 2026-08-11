@@ -10,7 +10,7 @@ from .errors import (
 from .loader import AdapterBundle, load_adapter_bundle, load_adapters_from_dir
 from .types import ResolutionResult
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "AdapterBundle",
