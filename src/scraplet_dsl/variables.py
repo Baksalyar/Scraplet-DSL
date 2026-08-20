@@ -43,7 +43,7 @@ class VarStore:
             if key not in self.values:
                 raise ExecutionError(f"Missing variable for template: {key}")
             value = self.values[key]
-            return ",".join(value) if isinstance(value, list) else str(value)
+            return ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
 
         return _template_pattern.sub(_replace, text)
 

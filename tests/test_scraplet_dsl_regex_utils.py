@@ -1,7 +1,14 @@
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from scraplet_dsl.errors import ExecutionError
 from scraplet_dsl.regex_utils import compile_safe_regex
+
+SAFE_ATOMS = st.characters(
+    blacklist_categories=("Cc", "Cs"),
+    blacklist_characters=r"\.^$*+?{}[]|()",
+).filter(lambda atom: not atom.isspace())
 
 # Patterns that are nested-repeat (catastrophic-backtracking) shapes and must be
 # rejected by the safety guard. These are the regressions the guard exists for.
@@ -24,6 +31,7 @@ SAFE_PATTERNS = [
     r"[a+b]*",
     r"\(a\)+",
     r"(a|b)+",
+    r"(?:a|b)+",
     r"(?:ab|cd)+",
     r"([\w-])+",
     r"(a){2,3}",
@@ -41,10 +49,34 @@ POSSESSIVE_AND_ATOMIC_PATTERNS = [
     r"(?>a+)b",
 ]
 
+SCANNER_EDGE_PATTERNS = [
+    r"(?=a)a",
+    r"(?!b)a",
+    r"(?<=a)b",
+    r"(?<!a)b",
+    r"(?P<letter>a)(?P=letter)",
+    r"(a)?(?(1)b|c)",
+    r"(a|a)",
+    r"(a|)",
+    r"(.a|.b)+",
+    r"(a(?:b|c)|d)+",
+    r"((a+))",
+    r"a{word}",
+    r"[]a]",
+    r"[^]a]",
+    r"(?x:a(?-x: )b)",
+]
+
 
 @pytest.mark.parametrize("pattern", NESTED_QUANT_PATTERNS)
 def test_compile_safe_regex_rejects_nested_quantifiers(pattern: str) -> None:
     with pytest.raises(ExecutionError, match="nested repeated subpatterns are not allowed"):
+        compile_safe_regex(pattern, label="test")
+
+
+@pytest.mark.parametrize("pattern", [r"(a|a)+", r"(?:a|aa)+"])
+def test_compile_safe_regex_rejects_ambiguous_repeated_alternatives(pattern: str) -> None:
+    with pytest.raises(ExecutionError, match="ambiguous repeated alternatives"):
         compile_safe_regex(pattern, label="test")
 
 
@@ -59,6 +91,31 @@ def test_compile_safe_regex_accepts_possessive_and_atomic(pattern: str) -> None:
     # Possessive quantifiers and atomic groups suppress backtracking, so they do
     # not form a catastrophic-backtracking shape even when stacked.
     compile_safe_regex(pattern, label="test")
+
+
+@pytest.mark.parametrize("pattern", SCANNER_EDGE_PATTERNS)
+def test_compile_safe_regex_accepts_scanner_edge_patterns(pattern: str) -> None:
+    compile_safe_regex(pattern, label="test")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"(a|a){2}",
+        r"(\w|\w)+",
+        r"([ab]|[ab]c)+",
+        r"(a(?:b|c)|ad)+",
+    ],
+)
+def test_compile_safe_regex_rejects_scanner_edge_alternatives(pattern: str) -> None:
+    with pytest.raises(ExecutionError, match="ambiguous repeated alternatives"):
+        compile_safe_regex(pattern, label="test")
+
+
+@pytest.mark.parametrize("pattern", [r"(a+?b)+", r"(a{2,3}?b)+", r"(a+){2}"])
+def test_compile_safe_regex_rejects_scanner_edge_nested_repeats(pattern: str) -> None:
+    with pytest.raises(ExecutionError, match="nested repeated subpatterns"):
+        compile_safe_regex(pattern, label="test")
 
 
 def test_compile_safe_regex_includes_label_in_message() -> None:
@@ -95,3 +152,17 @@ def test_compile_safe_regex_still_flags_global_verbose_nested() -> None:
     pattern = r"(?x)  ( \w+  )  +  # group of word chars repeated"
     with pytest.raises(ExecutionError, match="nested repeated subpatterns"):
         compile_safe_regex(pattern, label="test")
+
+
+@given(SAFE_ATOMS)
+def test_compile_safe_regex_rejects_generated_nested_repeats(atom: str) -> None:
+    with pytest.raises(ExecutionError, match="nested repeated subpatterns"):
+        compile_safe_regex(f"({atom}+)+", label="test")
+
+
+@given(SAFE_ATOMS, SAFE_ATOMS)
+def test_compile_safe_regex_rejects_generated_overlapping_alternatives(
+    atom: str, suffix: str
+) -> None:
+    with pytest.raises(ExecutionError, match="ambiguous repeated alternatives"):
+        compile_safe_regex(f"({atom}|{atom}{suffix})+", label="test")

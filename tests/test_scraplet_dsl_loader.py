@@ -6,19 +6,6 @@ from scraplet_dsl.loader import load_adapter_bundle, load_adapters_from_dir
 from scraplet_dsl.steps import DateTimeStep, FetchStep, JsonStep, ParseDateStep
 
 
-def _bundle_with_step(step: dict[str, object]) -> dict[str, object]:
-    return {
-        "schema_version": 1,
-        "adapters": [
-            {
-                "name": "demo",
-                "url_triggers": {"domains": ["example.com"]},
-                "steps": [step],
-            }
-        ],
-    }
-
-
 def _select_step(**overrides: object) -> dict[str, object]:
     step: dict[str, object] = {
         "type": "select",
@@ -75,6 +62,172 @@ def test_load_adapter_bundle_rejects_invalid_schema_version(
 ) -> None:
     with pytest.raises(Exception, match=expected):
         load_adapter_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    ("bundle", "expected"),
+    [
+        ({"schema_version": 1, "adapters": "nope"}, "adapters must be a list"),
+        ({"schema_version": 1, "adapters": ["nope"]}, "adapter must be a table"),
+        (
+            {"schema_version": 1, "adapters": [{"url_triggers": {}, "steps": []}]},
+            "adapter.name must be a non-empty string",
+        ),
+        (
+            {"schema_version": 1, "adapters": [{"name": "demo", "steps": []}]},
+            "url_triggers must be a table",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "adapters": [
+                    {"name": "demo", "url_triggers": {}, "steps": []},
+                ],
+            },
+            "url_triggers.domains must be a non-empty list",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "adapters": [
+                    {
+                        "name": "demo",
+                        "url_triggers": {"domains": ["example.com"]},
+                    },
+                ],
+            },
+            "adapter 'demo' must include steps",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "adapters": [
+                    {
+                        "name": "demo",
+                        "url_triggers": {"domains": ["example.com"]},
+                        "steps": [None],
+                    },
+                ],
+            },
+            "step must be a table",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "adapters": [
+                    {
+                        "name": "demo",
+                        "url_triggers": {"domains": ["example.com"]},
+                        "steps": [{}],
+                    },
+                ],
+            },
+            "step.type must be a string",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "adapters": [
+                    {
+                        "name": "demo",
+                        "url_triggers": {"domains": ["example.com"]},
+                        "steps": [{"type": "unknown"}],
+                    },
+                ],
+            },
+            "Unknown step type: unknown",
+        ),
+    ],
+)
+def test_loader_rejects_malformed_bundle_shapes(bundle: dict[str, object], expected: str) -> None:
+    with pytest.raises(Exception, match=expected):
+        load_adapter_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        ({"type": "assign", "var": "value", "value": object()}, "assign.value must be"),
+        (
+            {"type": "assign", "var": "value", "value": [1]},
+            "assign.value list must be strings",
+        ),
+        ({"type": "output", "output": {}}, "output.output must be a non-empty table"),
+        ({"type": "output", "output": {1: "value"}}, "output.output keys must be strings"),
+        ({"type": "output", "output": {"value": object()}}, "output.output values must be"),
+        (
+            {"type": "output", "output": {"value": [1]}},
+            "output.output list values must be strings",
+        ),
+        ({"type": "datetime", "var": "now", "format": 1}, "datetime.format must be a string"),
+        (
+            {"type": "parse_date", "input_var": "raw", "output": "date", "month_names": "jan"},
+            "parse_date.month_names must be a list",
+        ),
+    ],
+)
+def test_loader_rejects_invalid_step_values(
+    step: dict[str, object], expected: str, make_bundle_raw
+) -> None:
+    with pytest.raises(Exception, match=expected):
+        load_adapter_bundle(make_bundle_raw(step))
+
+
+def test_loader_rejects_invalid_trigger_lists_and_headers() -> None:
+    invalid_bundles = [
+        (
+            {"domains": [1]},
+            "url_triggers.domains must contain strings",
+        ),
+        (
+            {"domains": ["example.com"], "path_patterns": "pattern"},
+            "url_triggers.path_patterns must be a list",
+        ),
+        (
+            {"domains": ["example.com"], "path_patterns": [""]},
+            "url_triggers.path_patterns must contain strings",
+        ),
+    ]
+    for triggers, expected in invalid_bundles:
+        with pytest.raises(Exception, match=expected):
+            load_adapter_bundle(
+                {
+                    "schema_version": 1,
+                    "adapters": [
+                        {
+                            "name": "demo",
+                            "url_triggers": triggers,
+                            "steps": [{"type": "output", "output": {"ok": "yes"}}],
+                        }
+                    ],
+                }
+            )
+
+    for headers, expected in [(None, "headers must be a table"), ({"": "value"}, "header keys")]:
+        with pytest.raises(Exception, match=expected):
+            load_adapter_bundle(
+                {
+                    "schema_version": 1,
+                    "adapters": [
+                        {
+                            "name": "demo",
+                            "url_triggers": {"domains": ["example.com"]},
+                            "headers": headers,
+                            "steps": [{"type": "output", "output": {"ok": "yes"}}],
+                        }
+                    ],
+                }
+            )
+
+
+def test_load_adapters_from_dir_rejects_missing_or_invalid_toml(tmp_path) -> None:
+    with pytest.raises(Exception, match="Not a directory"):
+        load_adapters_from_dir(tmp_path / "missing")
+
+    invalid = tmp_path / "invalid.toml"
+    invalid.write_text("not = [valid", encoding="utf-8")
+    with pytest.raises(Exception, match=r"Invalid TOML in .*invalid\.toml"):
+        load_adapters_from_dir(tmp_path)
 
 
 def test_loader_parses_new_step_types_and_fetch_options() -> None:
@@ -145,6 +298,30 @@ feed_url = "https://example.com/feed.xml"
     assert bundle.adapters[0].name == "demo"
 
 
+@pytest.mark.parametrize("field", ["retry_backoff", "timeout"])
+def test_loader_rejects_non_finite_fetch_timing_from_toml(tmp_path, field: str) -> None:
+    adapter_file = tmp_path / "non_finite.toml"
+    adapter_file.write_text(
+        f"""
+name = "demo"
+
+[url_triggers]
+domains = ["example.com"]
+
+[[steps]]
+type = "fetch"
+url = "https://example.com"
+{field} = nan
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        Exception, match=rf"{re.escape(str(adapter_file))}: fetch\.{field} must be finite"
+    ):
+        load_adapters_from_dir(tmp_path)
+
+
 def test_load_adapters_from_dir_includes_source_file_in_validation_errors(
     tmp_path,
 ) -> None:
@@ -168,6 +345,42 @@ mode = 42
 
     match = rf"{re.escape(str(adapter_file))}: select\.mode must be a string"
     with pytest.raises(Exception, match=match):
+        load_adapters_from_dir(tmp_path)
+
+
+def test_loader_enforces_step_limit(make_bundle_raw) -> None:
+    bundle = make_bundle_raw({"type": "output", "output": {"ok": "yes"}})
+    adapter = bundle["adapters"][0]
+    adapter["steps"] *= 50
+    assert len(load_adapter_bundle(bundle).adapters[0].steps) == 50
+
+    adapter["steps"].append({"type": "output", "output": {"ok": "no"}})
+    with pytest.raises(Exception, match="adapter 'demo' must contain at most 50 steps"):
+        load_adapter_bundle(bundle)
+
+
+def test_loader_enforces_adapter_limit() -> None:
+    def make_adapter(index: int) -> dict[str, object]:
+        return {
+            "name": f"demo-{index}",
+            "url_triggers": {"domains": ["example.com"]},
+            "steps": [{"type": "output", "output": {"ok": "yes"}}],
+        }
+
+    adapters = [make_adapter(index) for index in range(200)]
+    bundle: dict[str, object] = {"schema_version": 1, "adapters": adapters}
+    assert len(load_adapter_bundle(bundle).adapters) == 200
+
+    adapters.append(make_adapter(200))
+    with pytest.raises(Exception, match="adapters must contain at most 200 entries"):
+        load_adapter_bundle(bundle)
+
+
+def test_load_adapters_from_dir_enforces_adapter_limit(tmp_path) -> None:
+    for index in range(201):
+        (tmp_path / f"{index:03}.toml").touch()
+
+    with pytest.raises(Exception, match="adapter directory must contain at most 200 TOML files"):
         load_adapters_from_dir(tmp_path)
 
 
@@ -218,9 +431,11 @@ def test_loader_rejects_unsupported_adapter_url_field() -> None:
         ),
     ],
 )
-def test_loader_rejects_invalid_select_options(step: dict[str, object], expected: str) -> None:
+def test_loader_rejects_invalid_select_options(
+    step: dict[str, object], expected: str, make_bundle_raw
+) -> None:
     with pytest.raises(Exception, match=expected):
-        load_adapter_bundle(_bundle_with_step(step))
+        load_adapter_bundle(make_bundle_raw(step))
 
 
 def test_loader_rejects_non_string_step_format() -> None:
@@ -422,21 +637,22 @@ def test_loader_rejects_bool_priority() -> None:
 def test_loader_rejects_invalid_fetch_numeric_options(
     step: dict[str, object],
     expected: str,
+    make_bundle_raw,
 ) -> None:
     with pytest.raises(Exception, match=expected):
-        load_adapter_bundle(_bundle_with_step(step))
+        load_adapter_bundle(make_bundle_raw(step))
 
 
-def test_loader_accepts_fetch_retry_ceiling() -> None:
-    bundle = load_adapter_bundle(_bundle_with_step(_fetch_step(retry=10)))
+def test_loader_accepts_fetch_retry_ceiling(make_bundle_raw) -> None:
+    bundle = load_adapter_bundle(make_bundle_raw(_fetch_step(retry=10)))
 
     assert bundle.adapters[0].steps[0].retry == 10
 
 
 @pytest.mark.parametrize("value", [True, -1])
-def test_loader_rejects_invalid_replace_count(value: object) -> None:
+def test_loader_rejects_invalid_replace_count(value: object, make_bundle_raw) -> None:
     with pytest.raises(Exception, match=r"replace\.count must be (an int|>= 0)"):
-        load_adapter_bundle(_bundle_with_step(_replace_step(count=value)))
+        load_adapter_bundle(make_bundle_raw(_replace_step(count=value)))
 
 
 def test_loader_rejects_invalid_path_pattern_regex() -> None:
@@ -490,9 +706,11 @@ def test_loader_rejects_unsafe_path_pattern_regex() -> None:
         (_replace_step(pattern=r"^(a+)+$"), r"unsafe replace\.pattern regex '\^\(a\+\)\+\$':"),
     ],
 )
-def test_loader_rejects_unsafe_step_regexes(step: dict[str, object], expected: str) -> None:
+def test_loader_rejects_unsafe_step_regexes(
+    step: dict[str, object], expected: str, make_bundle_raw
+) -> None:
     with pytest.raises(Exception, match=expected):
-        load_adapter_bundle(_bundle_with_step(step))
+        load_adapter_bundle(make_bundle_raw(step))
 
 
 def test_loader_rejects_duplicate_adapter_names_in_bundle() -> None:

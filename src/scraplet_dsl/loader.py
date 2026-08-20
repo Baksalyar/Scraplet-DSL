@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,9 @@ from .steps import (
 )
 from .types import Value
 
+_MAX_ADAPTERS_PER_BUNDLE = 200
+_MAX_STEPS_PER_ADAPTER = 50
+
 
 @dataclass(frozen=True)
 class AdapterBundle:
@@ -45,6 +49,10 @@ def load_adapter_bundle(raw: dict[str, object]) -> AdapterBundle:
     adapters_raw = raw.get("adapters")
     if not isinstance(adapters_raw, list):
         raise ScriptValidationError("adapters must be a list")
+    if len(adapters_raw) > _MAX_ADAPTERS_PER_BUNDLE:
+        raise ScriptValidationError(
+            f"adapters must contain at most {_MAX_ADAPTERS_PER_BUNDLE} entries"
+        )
     adapters: list[AdapterSpec] = []
     for item in adapters_raw:
         if not isinstance(item, dict):
@@ -61,8 +69,14 @@ def load_adapters_from_dir(directory: Path | str) -> AdapterBundle:
     if not dir_path.is_dir():
         raise ScriptValidationError(f"Not a directory: {dir_path}")
 
+    toml_files = sorted(dir_path.glob("*.toml"))
+    if len(toml_files) > _MAX_ADAPTERS_PER_BUNDLE:
+        raise ScriptValidationError(
+            f"adapter directory must contain at most {_MAX_ADAPTERS_PER_BUNDLE} TOML files"
+        )
+
     adapters: list[AdapterSpec] = []
-    for toml_file in sorted(dir_path.glob("*.toml")):
+    for toml_file in toml_files:
         try:
             with toml_file.open("rb") as handle:
                 raw = tomllib.load(handle)
@@ -87,6 +101,10 @@ def _parse_adapter(raw: dict[str, object], source_file: str | None = None) -> Ad
         steps_raw = raw.get("steps")
         if not isinstance(steps_raw, list) or not steps_raw:
             raise ScriptValidationError(f"adapter '{name}' must include steps")
+        if len(steps_raw) > _MAX_STEPS_PER_ADAPTER:
+            raise ScriptValidationError(
+                f"adapter '{name}' must contain at most {_MAX_STEPS_PER_ADAPTER} steps"
+            )
         steps = tuple(_parse_step(step, adapter_name=name) for step in steps_raw)
         priority = _coerce_int(raw.get("priority"), f"adapter '{name}' priority", default=100)
         if "url" in raw:
@@ -381,6 +399,8 @@ def _coerce_float(
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ScriptValidationError(f"{name} must be a number")
     result = float(value)
+    if not math.isfinite(result):
+        raise ScriptValidationError(f"{name} must be finite")
     if min_value is not None:
         if exclusive_min and result <= min_value:
             raise ScriptValidationError(f"{name} must be > {min_value:g}")

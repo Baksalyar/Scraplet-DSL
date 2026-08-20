@@ -58,10 +58,9 @@ class HttpxFetcher:
     ) -> FetchResult:
         effective_timeout = self._timeout if timeout is None else timeout
 
-        # Merge global headers with per-request headers
-        request_headers = dict(self._headers)
-        if headers:
-            request_headers.update(headers)
+        # Host-configured headers take precedence over untrusted adapter values.
+        request_headers = httpx.Headers(headers)
+        request_headers.update(self._headers)
 
         # Validate the initial URL (scheme + allowlist) before opening any
         # socket. This prevents contacting hosts that the caller has not

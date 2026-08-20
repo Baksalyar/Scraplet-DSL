@@ -1,28 +1,12 @@
-from collections.abc import Mapping
+from pathlib import Path
 
-from scraplet_dsl.engine import AdapterSpec, ScriptEngine, UrlTriggers
+from scraplet_dsl.engine import ScriptEngine
 from scraplet_dsl.html import LxmlHtmlParser
-from scraplet_dsl.http import Fetcher, FetchResult
 from scraplet_dsl.steps import FetchStep, OutputStep, RegexStep, SelectStep
 
 
-class StubFetcher(Fetcher):
-    def fetch(
-        self,
-        url: str,
-        *,
-        timeout: float | None = None,
-        headers: Mapping[str, str] | None = None,
-    ) -> FetchResult:
-        html = (
-            "<html><head><title>Example</title></head>"
-            '<body><h1>Sample Title</h1><time datetime="2024-01-01"></time></body>'
-            "</html>"
-        )
-        return FetchResult(body=html, status=200, final_url=url, headers={})
-
-
-def test_end_to_end_fetch_select_regex_output() -> None:
+def test_end_to_end_fetch_select_regex_output(make_adapter, make_fetcher, fixture_path) -> None:
+    html = Path(fixture_path("article.html")).read_text()
     steps = (
         FetchStep(url_var="input_url", save_body_as="html"),
         SelectStep(html_var="html", selector="h1", output="title"),
@@ -33,11 +17,9 @@ def test_end_to_end_fetch_select_regex_output() -> None:
         ),
         OutputStep(output={"title": "${title}", "published_at": "${published_at}"}),
     )
-    adapter = AdapterSpec(
-        name="article",
-        triggers=UrlTriggers(domains=("example.com",)),
-        steps=steps,
+    adapter = make_adapter(steps)
+    engine = ScriptEngine(
+        fetcher=make_fetcher({"https://example.com/article": html}), parser=LxmlHtmlParser()
     )
-    engine = ScriptEngine(fetcher=StubFetcher(), parser=LxmlHtmlParser())
     result = engine.resolve(adapter, "https://example.com/article")
     assert result.output == {"title": "Sample Title", "published_at": "2024-01-01"}

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from urllib.parse import urlparse
 
 from .errors import ExecutionError, MissingDependencyError, ScrapletError
@@ -11,7 +12,7 @@ from .html import HtmlParser, LxmlHtmlParser
 from .http import Fetcher, HttpxFetcher
 from .regex_utils import compile_safe_regex
 from .steps import ExecutionContext, Step
-from .types import ResolutionResult
+from .types import ResolutionResult, StepTrace
 from .variables import VarStore
 
 
@@ -64,6 +65,22 @@ def _format_step_error(adapter_name: str, index: int, step: object, exc: BaseExc
     return f"Adapter '{adapter_name}' step {index} ({step_name}): {exc}"
 
 
+def _trace_vars(step: object, kind: str) -> tuple[str, ...]:
+    if not is_dataclass(step):
+        return ()
+    names: list[str] = []
+    for item in fields(step):
+        value = getattr(step, item.name)
+        if isinstance(value, str) and (
+            (kind == "input" and (item.name.endswith("_var") or item.name == "var"))
+            or (kind == "output" and (item.name in {"output", "var"} or item.name.endswith("_as")))
+        ):
+            names.append(value)
+        elif kind == "output" and item.name == "output" and isinstance(value, dict):
+            names.extend(str(name) for name in value)
+    return tuple(dict.fromkeys(names))
+
+
 @dataclass(frozen=True)
 class AdapterSpec:
     """An adapter definition with triggers and ordered steps."""
@@ -88,7 +105,7 @@ class ScriptEngine:
         parser: HtmlParser | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
-        self._fetcher = fetcher or HttpxFetcher(headers=headers)
+        self._fetcher = fetcher if fetcher is not None else HttpxFetcher(headers=headers)
         # The HTML parser is built lazily so that non-HTML adapters/tests can
         # construct a `ScriptEngine` without the optional `lxml`/`cssselect`
         # dependencies being importable. Only steps that need an HTML parser
@@ -108,7 +125,8 @@ class ScriptEngine:
         adapter: AdapterSpec,
         url: str,
         *,
-        timeout: float | None = None,
+        timeout: float | None = 60.0,
+        on_step: Callable[[StepTrace], None] | None = None,
     ) -> ResolutionResult:
         """Run `adapter.steps` against `url` and return the resolved result.
 
@@ -120,14 +138,21 @@ class ScriptEngine:
             The URL that is being resolved. It populates the `input_url` family
             of variables.
         timeout:
-            Optional overall budget in seconds for the whole `resolve()` call.
-            When set, an internal deadline is propagated through
+            Overall budget in seconds for the whole `resolve()` call. Defaults
+            to 60 seconds; pass `None` to disable the deadline. When set, an
+            internal deadline is propagated through
             `ExecutionContext`; steps check it before expensive work and
             `FetchStep` additionally caps its retry backoff sleep so a slow or
             wedged fetch cannot exhaust the budget. Must be `> 0` when given.
+        on_step:
+            Optional callback that enables tracing and receives one `StepTrace`
+            after each step, including steps that raise an execution error.
         """
-        if timeout is not None and timeout <= 0:
-            raise ExecutionError("resolve timeout must be > 0")
+        if timeout is not None:
+            if not math.isfinite(timeout):
+                raise ExecutionError("resolve timeout must be finite")
+            if timeout <= 0:
+                raise ExecutionError("resolve timeout must be > 0")
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         parsed = urlparse(url)
         host = parsed.hostname or parsed.netloc or ""
@@ -147,23 +172,45 @@ class ScriptEngine:
             get_parser=self._get_parser,
             headers=adapter.headers,
             deadline=deadline,
+            trace_details={} if on_step is not None else None,
         )
+        trace: list[StepTrace] | None = [] if on_step is not None else None
         for index, step in enumerate(adapter.steps):
+            started = time.monotonic() if trace is not None else 0.0
+            if ctx.trace_details is not None:
+                ctx.trace_details.clear()
+            error: str | None = None
             try:
                 ctx.check_deadline()
                 step.execute(ctx)
             except MissingDependencyError as exc:
+                error = str(exc)
                 raise MissingDependencyError(
                     _format_step_error(adapter.name, index, step, exc)
                 ) from exc
             except ScrapletError as exc:
+                error = str(exc)
                 raise ExecutionError(_format_step_error(adapter.name, index, step, exc)) from exc
             except Exception as exc:
+                error = str(exc)
                 raise ExecutionError(_format_step_error(adapter.name, index, step, exc)) from exc
+            finally:
+                if trace is not None:
+                    event = StepTrace(
+                        step_type=step.__class__.__name__,
+                        input_vars=_trace_vars(step, "input"),
+                        output_vars=_trace_vars(step, "output"),
+                        duration=time.monotonic() - started,
+                        error=error,
+                        details=dict(ctx.trace_details or {}),
+                    )
+                    trace.append(event)
+                    on_step(event)
         return ResolutionResult(
             adapter=adapter.name,
             variables=variables.values,
             output=ctx.output,
+            trace=tuple(trace) if trace is not None else None,
         )
 
 

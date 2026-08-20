@@ -24,6 +24,9 @@ dist/
 .eggs/
 pip-wheel-metadata/
 
+# Local source generations for the curated project artwork
+assets/*Gemini_Generated_Image*.png
+
 # OS / editor files
 .DS_Store
 .idea/

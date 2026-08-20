@@ -14,21 +14,22 @@ from scraplet_dsl.http import HttpxFetcher
             {"X-Local": "local"},
             {"X-Global": "global", "X-Local": "local", "User-Agent": "test-agent"},
         ),
-        ({"X-Test": "global"}, {"X-Test": "local"}, {"X-Test": "local"}),
+        ({"Authorization": "global"}, {"authorization": "local"}, {"Authorization": "global"}),
     ],
 )
 def test_httpx_fetcher_merges_headers(
     global_headers: dict[str, str],
     local_headers: dict[str, str],
     expected_headers: dict[str, str],
+    make_response,
 ) -> None:
-    mock_response = _make_response(status=200, body=b"ok", url="https://example.com/")
+    mock_response = make_response(status=200, body=b"ok", url="https://example.com/")
 
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
 
-        fetcher = HttpxFetcher(headers=global_headers)
+        fetcher = HttpxFetcher(headers=global_headers, allow_domains=("example.com",))
         fetcher.fetch("https://example.com/", headers=local_headers)
 
         mock_client_class.assert_called_once()
@@ -39,25 +40,9 @@ def test_httpx_fetcher_merges_headers(
         assert kwargs["follow_redirects"] is False
 
 
-def _make_response(*, status: int, body: bytes, url: str, location: str | None = None) -> MagicMock:
-    """Build a MagicMock that quacks like an httpx.Response."""
-    response = MagicMock(spec=httpx.Response)
-    response.status_code = status
-    response.url = url
-    response.headers = {"location": location} if location else {}
-
-    def _iter_bytes() -> "list[bytes]":
-        return [body]
-
-    response.iter_bytes = MagicMock(return_value=iter(_iter_bytes()))
-    # Default: no redirect chain.
-    response.next_request = None
-    return response
-
-
 def test_httpx_fetcher_rejects_disallowed_scheme() -> None:
     """Disallowed schemes must be rejected before the client opens a socket."""
-    fetcher = HttpxFetcher()
+    fetcher = HttpxFetcher(allow_domains=("example.com",))
     with patch("httpx.Client") as mock_client_class:
         mock_client_class.return_value.__enter__.return_value.send.side_effect = AssertionError(
             "client.send should not be called for unsupported schemes"
@@ -77,9 +62,9 @@ def test_httpx_fetcher_rejects_host_not_in_allowlist_before_request() -> None:
             fetcher.fetch("https://blocked.example/")
 
 
-def test_httpx_fetcher_allows_host_in_allowlist_subdomain() -> None:
+def test_httpx_fetcher_allows_host_in_allowlist_subdomain(make_response) -> None:
     """Subdomains of an allowed domain are accepted."""
-    mock_response = _make_response(status=200, body=b"ok", url="https://api.allowed.example/")
+    mock_response = make_response(status=200, body=b"ok", url="https://api.allowed.example/")
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
@@ -90,27 +75,29 @@ def test_httpx_fetcher_allows_host_in_allowlist_subdomain() -> None:
     assert result.body == "ok"
 
 
-def test_httpx_fetcher_private_network_blocking_is_enabled_by_default() -> None:
-    mock_response = _make_response(status=200, body=b"ok", url="http://127.0.0.1/")
+def test_httpx_fetcher_private_network_blocking_is_enabled_by_default(make_response) -> None:
+    mock_response = make_response(status=200, body=b"ok", url="http://127.0.0.1/")
 
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
 
         with pytest.raises(httpx.HTTPError, match="private or local network"):
-            HttpxFetcher().fetch("http://127.0.0.1/")
+            HttpxFetcher(allow_domains=("127.0.0.1",)).fetch("http://127.0.0.1/")
 
         mock_client.send.assert_not_called()
 
 
-def test_httpx_fetcher_private_network_blocking_can_be_disabled() -> None:
-    mock_response = _make_response(status=200, body=b"ok", url="http://127.0.0.1/")
+def test_httpx_fetcher_private_network_blocking_can_be_disabled(make_response) -> None:
+    mock_response = make_response(status=200, body=b"ok", url="http://127.0.0.1/")
 
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
 
-        result = HttpxFetcher(block_private_networks=False).fetch("http://127.0.0.1/")
+        result = HttpxFetcher(allow_domains=("127.0.0.1",), block_private_networks=False).fetch(
+            "http://127.0.0.1/"
+        )
 
     assert result.body == "ok"
 
@@ -121,7 +108,7 @@ def test_httpx_fetcher_warns_when_domain_allowlist_is_unset() -> None:
 
 
 def test_httpx_fetcher_blocks_private_ip_literal_before_request() -> None:
-    fetcher = HttpxFetcher(block_private_networks=True)
+    fetcher = HttpxFetcher(allow_domains=("127.0.0.1",), block_private_networks=True)
 
     with patch("httpx.Client") as mock_client_class:
         mock_client_class.return_value.__enter__.return_value.send.side_effect = AssertionError(
@@ -132,7 +119,7 @@ def test_httpx_fetcher_blocks_private_ip_literal_before_request() -> None:
 
 
 def test_httpx_fetcher_blocks_hostname_resolving_to_private_ip_before_request() -> None:
-    fetcher = HttpxFetcher(block_private_networks=True)
+    fetcher = HttpxFetcher(allow_domains=("internal.example",), block_private_networks=True)
 
     with (
         patch(
@@ -148,8 +135,10 @@ def test_httpx_fetcher_blocks_hostname_resolving_to_private_ip_before_request() 
             fetcher.fetch("https://internal.example/")
 
 
-def test_httpx_fetcher_allows_public_resolved_host_when_private_blocking_enabled() -> None:
-    mock_response = _make_response(status=200, body=b"ok", url="https://example.com/")
+def test_httpx_fetcher_allows_public_resolved_host_when_private_blocking_enabled(
+    make_response,
+) -> None:
+    mock_response = make_response(status=200, body=b"ok", url="https://example.com/")
 
     with (
         patch(
@@ -160,7 +149,9 @@ def test_httpx_fetcher_allows_public_resolved_host_when_private_blocking_enabled
     ):
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = mock_response
-        result = HttpxFetcher(block_private_networks=True).fetch("https://example.com/")
+        result = HttpxFetcher(allow_domains=("example.com",), block_private_networks=True).fetch(
+            "https://example.com/"
+        )
 
     assert result.body == "ok"
 
@@ -210,7 +201,7 @@ def test_httpx_fetcher_rejects_redirect_to_disallowed_scheme() -> None:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = redirect
         with pytest.raises(httpx.HTTPError, match="unsupported URL scheme"):
-            HttpxFetcher().fetch("https://example.com/start")
+            HttpxFetcher(allow_domains=("example.com",)).fetch("https://example.com/start")
 
 
 def test_httpx_fetcher_blocks_redirect_to_private_network_before_request() -> None:
@@ -230,7 +221,9 @@ def test_httpx_fetcher_blocks_redirect_to_private_network_before_request() -> No
             AssertionError("private redirect target must not be contacted"),
         ]
         with pytest.raises(httpx.HTTPError, match="private or local network"):
-            HttpxFetcher(block_private_networks=True).fetch("https://example.com/start")
+            HttpxFetcher(
+                allow_domains=("example.com", "127.0.0.1"), block_private_networks=True
+            ).fetch("https://example.com/start")
         assert mock_client.send.call_count == 1
 
 
@@ -253,12 +246,14 @@ def test_httpx_fetcher_enforces_max_redirects() -> None:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.side_effect = chain
         with pytest.raises(httpx.HTTPError, match="too many redirects"):
-            HttpxFetcher(max_redirects=3).fetch("https://example.com/0")
+            HttpxFetcher(allow_domains=("example.com",), max_redirects=3).fetch(
+                "https://example.com/0"
+            )
 
 
 def test_httpx_fetcher_streams_body_and_enforces_max_bytes() -> None:
     """Oversized responses must be rejected without buffering the full body."""
-    fetcher = HttpxFetcher(max_bytes=8)
+    fetcher = HttpxFetcher(allow_domains=("example.com",), max_bytes=8)
     response = MagicMock(spec=httpx.Response)
     response.status_code = 200
     response.url = "https://example.com/big"
@@ -277,7 +272,7 @@ def test_httpx_fetcher_streams_body_and_enforces_max_bytes() -> None:
 
 def test_httpx_fetcher_reads_body_via_iter_bytes() -> None:
     """Successful responses stream the body via `iter_bytes` (not `text`)."""
-    fetcher = HttpxFetcher(max_bytes=1024)
+    fetcher = HttpxFetcher(allow_domains=("example.com",), max_bytes=1024)
     response = MagicMock(spec=httpx.Response)
     response.status_code = 200
     response.url = "https://example.com/"
@@ -330,7 +325,9 @@ def test_httpx_fetcher_aborts_oversized_body_during_download() -> None:
 
     with patch("scraplet_dsl.http.httpx.Client", ClientFactory):
         with pytest.raises(httpx.HTTPError, match="response too large"):
-            HttpxFetcher(max_bytes=8).fetch("https://example.com/too-big")
+            HttpxFetcher(allow_domains=("example.com",), max_bytes=8).fetch(
+                "https://example.com/too-big"
+            )
 
     assert stream.yielded == 3
     assert stream.closed is True
@@ -350,7 +347,7 @@ def test_httpx_fetcher_rejects_non_utf8_body() -> None:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = response
         with pytest.raises(httpx.HTTPError, match="not valid UTF-8"):
-            HttpxFetcher().fetch("https://example.com/binary")
+            HttpxFetcher(allow_domains=("example.com",)).fetch("https://example.com/binary")
 
 
 @pytest.mark.parametrize(
@@ -364,14 +361,15 @@ def test_httpx_fetcher_returns_error_status_response_without_raising(
     status: int,
     body: bytes,
     url: str,
+    make_response,
 ) -> None:
     """HTTP error status codes are data so adapter logic can branch on status."""
-    response = _make_response(status=status, body=body, url=url)
+    response = make_response(status=status, body=body, url=url)
 
     with patch("httpx.Client") as mock_client_class:
         mock_client = mock_client_class.return_value.__enter__.return_value
         mock_client.send.return_value = response
-        result = HttpxFetcher().fetch(url)
+        result = HttpxFetcher(allow_domains=("example.com",)).fetch(url)
 
     assert result.status == status
     assert result.body == body.decode()

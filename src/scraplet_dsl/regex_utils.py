@@ -46,6 +46,10 @@ def compile_safe_regex(pattern: str, flags: int = 0, *, label: str) -> re.Patter
         raise ExecutionError(
             f"unsafe {label} {pattern!r}: nested repeated subpatterns are not allowed"
         )
+    if _contains_ambiguous_alternation_repeat(pattern):
+        raise ExecutionError(
+            f"unsafe {label} {pattern!r}: ambiguous repeated alternatives are not allowed"
+        )
     return compiled
 
 
@@ -202,6 +206,110 @@ def _contains_nested_repeat(pattern: str) -> bool:
         atom_quantified = False
         atom_contains_quant = False
     return False
+
+
+def _contains_ambiguous_alternation_repeat(pattern: str) -> bool:
+    """Reject repeated groups whose alternatives can consume the same prefix.
+
+    Python's backtracking engine can explore exponentially many paths for a
+    repeated group such as ``(a|a)+``. This deliberately only handles simple,
+    statically identifiable overlap; patterns with more complex semantics stay
+    subject to the existing conservative nested-repeat check.
+    """
+    for _, body_start, end in _group_ranges(pattern):
+        if not _has_quantifier_after(pattern, end):
+            continue
+        alternatives = _split_top_level_alternatives(pattern[body_start:end])
+        if len(alternatives) < 2:
+            continue
+        first_atoms = [_first_atom(alternative) for alternative in alternatives]
+        if first_atoms[0] is not None and all(atom == first_atoms[0] for atom in first_atoms):
+            return True
+    return False
+
+
+def _group_ranges(pattern: str) -> list[tuple[int, int, int]]:
+    """Return ``(opening, body_start, closing)`` ranges for balanced groups."""
+    ranges: list[tuple[int, int, int]] = []
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == "\\":
+            i += 2
+            continue
+        if pattern[i] == "[":
+            i = _skip_charclass(pattern, i)
+            continue
+        if pattern[i] != "(":
+            i += 1
+            continue
+        body_start, _, _, _ = _skip_group_header(pattern, i, False)
+        depth = 1
+        j = body_start
+        while j < len(pattern):
+            if pattern[j] == "\\":
+                j += 2
+                continue
+            if pattern[j] == "[":
+                j = _skip_charclass(pattern, j)
+                continue
+            if pattern[j] == "(":
+                depth += 1
+            elif pattern[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    ranges.append((i, body_start, j))
+                    break
+            j += 1
+        i += 1
+    return ranges
+
+
+def _has_quantifier_after(pattern: str, end: int) -> bool:
+    i = end + 1
+    if i >= len(pattern):
+        return False
+    if pattern[i] in "+*?":
+        return True
+    return pattern[i] == "{" and _BRACES.match(pattern, i) is not None
+
+
+def _split_top_level_alternatives(body: str) -> list[str]:
+    alternatives: list[str] = []
+    start = 0
+    depth = 0
+    i = 0
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        if body[i] == "[":
+            i = _skip_charclass(body, i)
+            continue
+        if body[i] == "(":
+            depth += 1
+        elif body[i] == ")":
+            depth -= 1
+        elif body[i] == "|" and depth == 0:
+            alternatives.append(body[start:i])
+            start = i + 1
+        i += 1
+    alternatives.append(body[start:])
+    return alternatives
+
+
+def _first_atom(alternative: str) -> str | None:
+    """Return a simple alternative's first consuming token, if identifiable."""
+    alternative = alternative.lstrip()
+    if not alternative:
+        return None
+    if alternative[0] == "\\":
+        return alternative[:2]
+    if alternative[0] == "[":
+        end = _skip_charclass(alternative, 0)
+        return alternative[:end] if end <= len(alternative) else None
+    if alternative[0] in "(.?^$":
+        return None
+    return alternative[0]
 
 
 def _skip_charclass(pattern: str, start: int) -> int:

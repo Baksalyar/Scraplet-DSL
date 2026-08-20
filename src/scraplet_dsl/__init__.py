@@ -8,7 +8,7 @@ from .errors import (
     ScriptValidationError,
 )
 from .loader import AdapterBundle, load_adapter_bundle, load_adapters_from_dir
-from .types import ResolutionResult
+from .types import ResolutionResult, StepTrace
 
 __version__ = "0.1.1"
 
@@ -21,6 +21,7 @@ __all__ = [
     "ScrapletError",
     "ScriptEngine",
     "ScriptValidationError",
+    "StepTrace",
     "UrlTriggers",
     "__version__",
     "load_adapter_bundle",

@@ -49,9 +49,24 @@ dateparser = "^1.2.0"
 pytest = "^8.2.0"
 pytest-cov = "^7.0.0"
 ruff = "^0.14.0"
+hypothesis = "^6.165"
+pytest-benchmark = "^5.2.3"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+addopts = ["--cov=scraplet_dsl", "--cov-report=term-missing", "-m", "not benchmark"]
+filterwarnings = ["error"]
+markers = [
+  "benchmark: opt-in performance benchmarks (run with -m benchmark)",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src/scraplet_dsl"]
+
+[tool.coverage.report]
+fail_under = 83.99
+precision = 2
 
 [build-system]
 requires = ["poetry-core"]

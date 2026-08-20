@@ -10,6 +10,21 @@ This project keeps a simple human-written changelog.
 - Every release should record user-visible changes here, especially breaking
   ones.
 
+## Unreleased
+
+- Explicitly injected falsey fetchers are now preserved, matching the existing
+  `None`-only handling for injected HTML parsers.
+- Non-finite fetch backoff, fetch timeout, and resolution timeout values are now
+  rejected during configuration or direct API use.
+- Unmatched optional regex capture groups now resolve to empty strings instead
+  of leaking `None` into variables or `findall` results.
+- `ScriptEngine.resolve` now applies a 60-second overall timeout by default;
+  pass `timeout=None` explicitly to disable the deadline.
+- Host-configured `HttpxFetcher` headers now take precedence over conflicting
+  adapter headers, including header names that differ only in case.
+- Adapter loading now rejects bundles or directories with more than 200
+  adapters and adapters with more than 50 steps.
+
 ## [0.1.1] - 2026-08-12
 
 - Python 3.14 support: `lxml` floor raised to 6.1.1 (first release with

@@ -1,12 +1,15 @@
 import json
+import math
+import sys
 from collections.abc import Mapping
 
 import pytest
 
 from scraplet_dsl.engine import AdapterSpec, ScriptEngine, UrlTriggers, select_adapter
-from scraplet_dsl.errors import ExecutionError
+from scraplet_dsl.errors import ExecutionError, MissingDependencyError
 from scraplet_dsl.http import Fetcher, FetchResult
 from scraplet_dsl.steps import (
+    AssertStep,
     AssignStep,
     DateTimeStep,
     FetchStep,
@@ -18,6 +21,35 @@ from scraplet_dsl.steps import (
     SelectStep,
     SetUrlStep,
 )
+
+
+class _UnusedFetcher(Fetcher):
+    def fetch(
+        self,
+        url: str,
+        *,
+        timeout: float | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> FetchResult:
+        raise AssertionError("fetcher should not be called")
+
+
+class _FalseyFetcher(Fetcher):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __bool__(self) -> bool:
+        return False
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        timeout: float | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> FetchResult:
+        self.calls += 1
+        return FetchResult(body="custom", status=200, final_url=url, headers={})
 
 
 def test_adapter_match_domain() -> None:
@@ -45,11 +77,25 @@ def test_script_engine_assign_and_output() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com")
     assert result.adapter == "demo"
     assert result.output is not None
     assert result.output["feed_url"] == "https://example.com/feed?c=UC123"
+
+
+def test_script_engine_preserves_falsey_fetcher() -> None:
+    fetcher = _FalseyFetcher()
+    adapter = AdapterSpec(
+        name="falsey_fetcher",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(FetchStep(url_var="input_url", save_body_as="body"),),
+    )
+
+    result = ScriptEngine(fetcher=fetcher).resolve(adapter, "https://example.com")
+
+    assert fetcher.calls == 1
+    assert result.variables["body"] == "custom"
 
 
 def test_regex_step_search_group() -> None:
@@ -63,7 +109,7 @@ def test_regex_step_search_group() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com")
     assert result.output is not None
     assert str(result.output["feed_url"]).endswith("c=UC123")
@@ -75,7 +121,7 @@ def test_engine_populates_input_parts() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=(),
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com/path?q=1")
     assert result.variables["input_host"] == "example.com"
     assert result.variables["input_path"] == "/path"
@@ -92,7 +138,7 @@ def test_set_url_step_updates_input_url() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com")
     assert result.output is not None
     assert result.output["feed_url"] == "https://example.com/rss"
@@ -113,7 +159,7 @@ def test_replace_step_updates_input_url() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com/")
     assert result.output is not None
     assert result.output["feed_url"] == "https://example.com/rss"
@@ -136,7 +182,7 @@ def test_set_url_step_refreshes_derived_url_parts() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com/news?c=1")
     assert result.output is not None
     assert result.output["url"] == "https://example.com/news/rss?c=1"
@@ -155,7 +201,7 @@ def test_set_url_step_prefix_and_suffix_wrap_the_existing_path() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com/news?c=1")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com/news?c=1")
     assert result.output is not None
     assert result.output["url"] == "https://example.com/archive/news/rss?c=1"
     assert result.output["path"] == "/archive/news/rss"
@@ -173,7 +219,7 @@ def test_set_url_step_relative_value_joins_against_input_url() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com/news?c=1")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com/news?c=1")
     assert result.output is not None
     assert result.output["url"] == "https://example.com/feed"
 
@@ -189,7 +235,7 @@ def test_set_url_step_absolute_value_overrides_input_url() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com/news")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com/news")
     assert result.output is not None
     assert result.output["url"] == "https://other.example/feed"
     assert result.output["host"] == "other.example"
@@ -216,7 +262,7 @@ def test_replace_step_on_input_url_refreshes_derived_url_parts() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     result = engine.resolve(adapter, "https://example.com/old/path?x=1")
     assert result.output is not None
     assert result.output["url"] == "https://example.com/feed"
@@ -234,7 +280,7 @@ def test_datetime_step_formats_value() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.output is not None
     assert str(result.output["year"]).isdigit()
     assert len(str(result.output["year"])) == 4
@@ -269,7 +315,7 @@ def test_parse_date_step_with_custom_month_names() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.output is not None
     assert result.output["date"] == "2024-09-14"
 
@@ -290,7 +336,7 @@ def test_parse_date_step_custom_month_names_do_not_match_inside_other_words() ->
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.output is not None
     assert result.output["date"] == ""
 
@@ -327,7 +373,7 @@ def _resolve_json_path(payload: object, path: str) -> object:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     return result.variables["value"]
 
 
@@ -350,6 +396,11 @@ def _resolve_json_path(payload: object, path: str) -> object:
         ({"items": [{"id": 42}, {"id": 7}]}, "items[0].id", 42),
         ({"items": [{"id": 42}, {"id": 7}]}, "items[1].id", 7),
         ({"items": [{"name": "a"}, {"name": "b"}]}, "items.name", ["a", "b"]),
+        (
+            {"items": [{"name": {"first": "a"}}, {"name": {"first": "b"}}]},
+            "items.name.first",
+            ["a", "b"],
+        ),
         ({"obj": {"name": "a"}}, "obj[0]", ""),
         ({"obj": {"name": "a"}}, "obj[*]", ""),
     ],
@@ -360,6 +411,28 @@ def test_json_step_preserves_path_result_shapes_and_scalar_types(
     expected: object,
 ) -> None:
     assert _resolve_json_path(payload, path) == expected
+
+
+def test_json_typed_list_renders_in_partial_output_template() -> None:
+    steps = (
+        AssignStep(
+            var="payload",
+            value=json.dumps({"items": [{"id": 1}, {"id": 2.5}, {"id": False}]}),
+            template=False,
+        ),
+        JsonStep(input_var="payload", path="items[*].id", output="ids"),
+        OutputStep(output={"ids": "IDs=${ids}"}),
+    )
+    adapter = AdapterSpec(
+        name="json_template",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=steps,
+    )
+
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+    assert result.variables["ids"] == [1, 2.5, False]
+    assert result.output == {"ids": "IDs=1,2.5,False"}
 
 
 def test_json_step_invalid_json_raises_execution_error() -> None:
@@ -373,7 +446,7 @@ def test_json_step_invalid_json_raises_execution_error() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match="JsonStep: invalid JSON"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 class _RetryFetcher(Fetcher):
@@ -417,6 +490,63 @@ def test_fetch_step_retries_and_passes_timeout() -> None:
     assert fetcher.timeouts == [1.5, 1.5, 1.5]
     assert result.output is not None
     assert result.output["body"] == "ok"
+
+
+def test_fetch_step_saves_status_and_final_url() -> None:
+    class RedirectingFetcher(Fetcher):
+        def fetch(
+            self,
+            url: str,
+            *,
+            timeout: float | None = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> FetchResult:
+            return FetchResult(
+                body="body",
+                status=206,
+                final_url="https://example.com/final",
+                headers={},
+            )
+
+    adapter = AdapterSpec(
+        name="fetch_metadata",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(
+            FetchStep(
+                url_var="input_url",
+                save_body_as="body",
+                save_status_as="status",
+                save_final_url_as="final_url",
+            ),
+        ),
+    )
+
+    result = ScriptEngine(fetcher=RedirectingFetcher()).resolve(adapter, "https://example.com")
+
+    assert result.variables["body"] == "body"
+    assert result.variables["status"] == 206
+    assert result.variables["final_url"] == "https://example.com/final"
+
+
+def test_fetch_step_raises_after_retry_exhaustion() -> None:
+    class AlwaysFailFetcher(Fetcher):
+        def fetch(
+            self,
+            url: str,
+            *,
+            timeout: float | None = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> FetchResult:
+            raise RuntimeError("unavailable")
+
+    adapter = AdapterSpec(
+        name="fetch_exhausted",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(FetchStep(url_var="input_url", retry=2, retry_backoff=0),),
+    )
+
+    with pytest.raises(ExecutionError, match=r"FetchStep failed after 3 attempts: unavailable"):
+        ScriptEngine(fetcher=AlwaysFailFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_fetch_step_applies_linear_retry_backoff(monkeypatch) -> None:
@@ -472,7 +602,7 @@ def test_engine_wraps_invalid_regex_into_execution_error() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"step 1 \(RegexStep\):"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_engine_wraps_invalid_regex_group_into_execution_error() -> None:
@@ -486,7 +616,7 @@ def test_engine_wraps_invalid_regex_group_into_execution_error() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"step 1 \(RegexStep\):"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_regex_step_ignores_case_with_flags() -> None:
@@ -499,8 +629,66 @@ def test_regex_step_ignores_case_with_flags() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.variables["match"] == "Hello"
+
+
+def test_regex_step_search_without_match_saves_empty_string() -> None:
+    adapter = AdapterSpec(
+        name="regex_no_match",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(
+            AssignStep(var="text", value="hello", template=False),
+            RegexStep(input_var="text", pattern="world", output="match"),
+        ),
+    )
+
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+    assert result.variables["match"] == ""
+
+
+@pytest.mark.parametrize("group", [None, 1, "optional"])
+def test_regex_step_search_normalizes_unmatched_optional_group(group: int | str | None) -> None:
+    adapter = AdapterSpec(
+        name="regex_optional_group",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(
+            AssignStep(var="text", value="b", template=False),
+            RegexStep(
+                input_var="text",
+                pattern=r"(?P<optional>a)?b",
+                output="match",
+                group=group,
+            ),
+        ),
+    )
+
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+    assert result.variables["match"] == ""
+
+
+@pytest.mark.parametrize("group", [None, 1, "optional"])
+def test_regex_step_findall_normalizes_unmatched_optional_group(group: int | str | None) -> None:
+    adapter = AdapterSpec(
+        name="regex_optional_findall",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(
+            AssignStep(var="text", value="b", template=False),
+            RegexStep(
+                input_var="text",
+                pattern=r"(?P<optional>a)?b",
+                output="matches",
+                mode="findall",
+                group=group,
+            ),
+        ),
+    )
+
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+    assert result.variables["matches"] == [""]
 
 
 def test_regex_step_rejects_unknown_flag() -> None:
@@ -514,7 +702,7 @@ def test_regex_step_rejects_unknown_flag() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"Unknown regex flag\(s\): x"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_regex_step_findall_supports_named_and_numeric_groups() -> None:
@@ -540,7 +728,7 @@ def test_regex_step_findall_supports_named_and_numeric_groups() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.variables["words"] == ["alpha", "beta"]
     assert result.variables["ids"] == ["1", "22"]
 
@@ -562,7 +750,7 @@ def test_regex_step_findall_invalid_group_is_wrapped() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"step 1 \(RegexStep\):"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_regex_step_reuses_compiled_pattern_between_resolutions(monkeypatch) -> None:
@@ -572,7 +760,7 @@ def test_regex_step_reuses_compiled_pattern_between_resolutions(monkeypatch) -> 
         triggers=UrlTriggers(domains=("example.com",)),
         steps=(AssignStep(var="text", value="Hello World", template=False), step),
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
 
     first = engine.resolve(adapter, "https://example.com")
     assert first.variables["match"] == "Hello"
@@ -601,7 +789,7 @@ def test_replace_step_ignores_case_with_flags() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.variables["out"] == "hi World"
 
 
@@ -616,7 +804,7 @@ def test_regex_step_rejects_duplicate_flag() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"Duplicate regex flag\(s\): i"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_replace_step_rejects_unknown_flag() -> None:
@@ -636,7 +824,7 @@ def test_replace_step_rejects_unknown_flag() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"Unknown regex flag\(s\): q"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_replace_step_rejects_duplicate_flag() -> None:
@@ -656,7 +844,7 @@ def test_replace_step_rejects_duplicate_flag() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"Duplicate regex flag\(s\): i"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_engine_wraps_unsafe_regex_into_execution_error() -> None:
@@ -670,7 +858,7 @@ def test_engine_wraps_unsafe_regex_into_execution_error() -> None:
         steps=steps,
     )
     with pytest.raises(ExecutionError, match=r"unsafe regex pattern '\^\(a\+\)\+\$':"):
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_replace_step_reuses_compiled_pattern_between_resolutions(monkeypatch) -> None:
@@ -686,7 +874,7 @@ def test_replace_step_reuses_compiled_pattern_between_resolutions(monkeypatch) -
         triggers=UrlTriggers(domains=("example.com",)),
         steps=(AssignStep(var="text", value="Hello World", template=False), step),
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
 
     first = engine.resolve(adapter, "https://example.com")
     assert first.variables["out"] == "hi World"
@@ -726,9 +914,65 @@ def test_datetime_step_emits_utc_value_with_tz_aware_now(monkeypatch) -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     assert result.output is not None
     assert result.output["stamp"] == "2030-01-02T03:04:05+0000"
+
+
+def test_select_step_requires_attr_for_attribute_extraction() -> None:
+    adapter = AdapterSpec(
+        name="select_missing_attr",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(
+            AssignStep(var="html", value="<root><a>link</a></root>", template=False),
+            SelectStep(html_var="html", selector="a", output="value", extract="attr"),
+        ),
+    )
+
+    with pytest.raises(ExecutionError, match="SelectStep requires attr when extract='attr'"):
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+
+@pytest.mark.parametrize("value", [None, [], "   "])
+def test_assert_step_rejects_missing_and_empty_values(value) -> None:
+    class ValueStep:
+        def execute(self, ctx) -> None:
+            ctx.variables.set("value", value)
+
+    adapter = AdapterSpec(
+        name="assert_empty",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(ValueStep(), AssertStep(var="value")),
+    )
+
+    with pytest.raises(ExecutionError, match="Missing or empty variable: value"):
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+
+def test_assert_step_uses_custom_message() -> None:
+    adapter = AdapterSpec(
+        name="assert_message",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(AssertStep(var="missing", message="required field missing"),),
+    )
+
+    with pytest.raises(ExecutionError, match="required field missing"):
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
+
+
+def test_parse_date_step_reports_missing_optional_dependency(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "dateparser", None)
+    adapter = AdapterSpec(
+        name="parse_date_missing_dependency",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(
+            AssignStep(var="raw", value="14 September 2024", template=False),
+            ParseDateStep(input_var="raw", output="date"),
+        ),
+    )
+
+    with pytest.raises(MissingDependencyError, match="optional dependency 'dateparser'"):
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
 
 def test_resolve_rejects_non_positive_timeout() -> None:
@@ -738,11 +982,25 @@ def test_resolve_rejects_non_positive_timeout() -> None:
         triggers=UrlTriggers(domains=("example.com",)),
         steps=steps,
     )
-    engine = ScriptEngine()
+    engine = ScriptEngine(fetcher=_UnusedFetcher())
     with pytest.raises(ExecutionError, match="resolve timeout must be > 0"):
         engine.resolve(adapter, "https://example.com", timeout=0)
     with pytest.raises(ExecutionError, match="resolve timeout must be > 0"):
         engine.resolve(adapter, "https://example.com", timeout=-0.5)
+
+
+@pytest.mark.parametrize("timeout", [math.nan, math.inf, -math.inf])
+def test_resolve_rejects_non_finite_timeout(timeout: float) -> None:
+    adapter = AdapterSpec(
+        name="non_finite_timeout",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(OutputStep(output={"ok": "yes"}),),
+    )
+
+    with pytest.raises(ExecutionError, match="resolve timeout must be finite"):
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(
+            adapter, "https://example.com", timeout=timeout
+        )
 
 
 class _ProbeStep:
@@ -755,9 +1013,11 @@ class _ProbeStep:
         self.executions += 1
 
 
-def test_resolve_without_timeout_does_not_propagate_deadline() -> None:
-    """No `timeout=` argument should leave `ExecutionContext.deadline` unset."""
+def test_resolve_uses_default_timeout(monkeypatch) -> None:
+    """Omitting `timeout=` should propagate the default 60-second deadline."""
     from scraplet_dsl.steps import ExecutionContext
+
+    monkeypatch.setattr("scraplet_dsl.engine.time.monotonic", lambda: 100.0)
 
     probe = _ProbeStep()
     steps = (probe, OutputStep(output={"ok": "yes"}))
@@ -777,13 +1037,13 @@ def test_resolve_without_timeout_does_not_propagate_deadline() -> None:
 
     OutputStep.execute = spy_execute  # type: ignore[method-assign]
     try:
-        ScriptEngine().resolve(adapter, "https://example.com")
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
     finally:
         OutputStep.execute = real_execute  # type: ignore[method-assign]
 
     assert len(captured) == 1
-    assert captured[0].deadline is None
-    assert captured[0].remaining() is None
+    assert captured[0].deadline == 160.0
+    assert captured[0].remaining() == 60.0
 
 
 def test_resolve_deadline_aborts_before_step_executes(monkeypatch) -> None:
@@ -804,7 +1064,7 @@ def test_resolve_deadline_aborts_before_step_executes(monkeypatch) -> None:
     with pytest.raises(
         ExecutionError, match=r"step 1 \(OutputStep\): resolution deadline exceeded"
     ):
-        ScriptEngine().resolve(adapter, "https://example.com", timeout=0.05)
+        ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com", timeout=0.05)
 
     assert probe.executions == 1
 
@@ -837,6 +1097,38 @@ def test_fetch_step_caps_retry_backoff_sleep_to_remaining_budget(monkeypatch) ->
     assert all(sleep <= 0.05 for sleep in sleeps), sleeps
 
 
+def test_fetch_step_caps_timeout_and_rejects_late_completion(monkeypatch) -> None:
+    clock = [100.0]
+
+    class _LateFetcher(Fetcher):
+        def __init__(self) -> None:
+            self.timeouts: list[float | None] = []
+
+        def fetch(
+            self,
+            url: str,
+            *,
+            timeout: float | None = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> FetchResult:
+            self.timeouts.append(timeout)
+            clock[0] = 100.06
+            return FetchResult(body="late", status=200, final_url=url, headers={})
+
+    fetcher = _LateFetcher()
+    adapter = AdapterSpec(
+        name="late_fetch",
+        triggers=UrlTriggers(domains=("example.com",)),
+        steps=(FetchStep(url_var="input_url", save_body_as="body"),),
+    )
+    monkeypatch.setattr("scraplet_dsl.engine.time.monotonic", lambda: clock[0])
+
+    with pytest.raises(ExecutionError, match=r"step 0 \(FetchStep\): resolution deadline exceeded"):
+        ScriptEngine(fetcher=fetcher).resolve(adapter, "https://example.com", timeout=0.01)
+
+    assert fetcher.timeouts == [pytest.approx(0.01)]
+
+
 def test_fetch_step_aborts_when_no_budget_left_for_next_retry(monkeypatch) -> None:
     """If the remaining budget is already 0 between retries, raise rather than
     starting another attempt that the deadline would immediately reject.
@@ -860,16 +1152,16 @@ def test_fetch_step_aborts_when_no_budget_left_for_next_retry(monkeypatch) -> No
     monkeypatch.setattr("scraplet_dsl.steps.time.sleep", sleeps.append)
 
     # Drive `time.monotonic()` so the deadline (computed once at the start
-    # of `resolve`) is still in the future during the pre-attempt check but
-    # already elapsed by the time the retry path checks the remaining budget.
+    # of `resolve`) is still in the future during the first fetch but already
+    # elapsed by the time the retry path checks the remaining budget.
     counter = [0]
     import scraplet_dsl.steps as steps_module
 
     def advancing_monotonic() -> float:
         counter[0] += 1
-        # Advance enough per call that, after three monotonic calls, time has
+        # Advance enough per call that, after five monotonic calls, time has
         # caught up with the tiny `timeout` budget below.
-        return 100.0 + (counter[0] - 1) * 0.0004
+        return 100.0 + (counter[0] - 1) * 0.00025
 
     monkeypatch.setattr(steps_module.time, "monotonic", advancing_monotonic)
 
@@ -910,6 +1202,20 @@ def test_fetch_step_rejects_non_positive_timeout_direct_construction() -> None:
         FetchStep(url="https://example.com", timeout=-1)
 
 
+@pytest.mark.parametrize("retry_backoff", [math.nan, math.inf, -math.inf])
+def test_fetch_step_rejects_non_finite_retry_backoff_direct_construction(
+    retry_backoff: float,
+) -> None:
+    with pytest.raises(ExecutionError, match="FetchStep retry_backoff must be finite"):
+        FetchStep(url="https://example.com", retry_backoff=retry_backoff)
+
+
+@pytest.mark.parametrize("timeout", [math.nan, math.inf, -math.inf])
+def test_fetch_step_rejects_non_finite_timeout_direct_construction(timeout: float) -> None:
+    with pytest.raises(ExecutionError, match="FetchStep timeout must be finite"):
+        FetchStep(url="https://example.com", timeout=timeout)
+
+
 def test_select_all_preserves_empty_text_values() -> None:
     # Wrapped in a single root so lxml doesn't coalesce the multi-root
     # fragment into the first <div> (which would duplicate "hello").
@@ -927,7 +1233,7 @@ def test_select_all_preserves_empty_text_values() -> None:
         steps=steps,
     )
 
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
     assert result.variables["values"] == ["", "hello"]
 
@@ -954,6 +1260,6 @@ def test_select_all_preserves_empty_attr_values() -> None:
         steps=steps,
     )
 
-    result = ScriptEngine().resolve(adapter, "https://example.com")
+    result = ScriptEngine(fetcher=_UnusedFetcher()).resolve(adapter, "https://example.com")
 
     assert result.variables["hrefs"] == ["", "https://example.com"]

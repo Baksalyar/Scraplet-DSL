@@ -9,7 +9,7 @@ It is designed as a reusable package that can be embedded in other applications 
 ## Features
 
 - URL trigger matching by domain and path regex
-- Deterministic step pipeline with strict schema validation
+- Deterministic step pipeline with schema validation
 - HTML extraction with CSS selectors (`lxml` + `cssselect`)
 - Regex extraction and replacement operations
 - JSON extraction with dot-path and array wildcard support
@@ -19,16 +19,16 @@ It is designed as a reusable package that can be embedded in other applications 
 
 ## Step Types
 
-- `fetch`: GET a URL from `url` or `url_var` (specify exactly one), saving the body to `save_body_as`; optional `save_status_as`, `save_final_url_as`, `retry`, `retry_backoff`, and `timeout`
+- `fetch`: GET a URL from `url` or `url_var` (exactly one is required at execution), saving the body to `save_body_as`; optional `save_status_as`, `save_final_url_as`, `retry`, `retry_backoff`, and `timeout`
 - `select`: CSS-select from HTML using `html_var`, `selector`, and `output`; `extract` chooses `text` (default), `html`, or `attr` (with `attr` naming the attribute), and `mode` chooses `first` (default) or `all` matches
-- `regex`: search/findall over variable content, with optional numeric or named capture-group selection and optional `flags` (`i`/`m`/`s`)
+- `regex`: `search`/`findall` over variable content, with optional numeric or named capture-group selection and optional `flags` (`i`/`m`/`s`); without `group`, `search` returns the first capture group when the pattern has one, otherwise the full match
 - `replace`: regex-replace an input variable, with optional `flags` (`i`/`m`/`s`) and non-negative `count` (`0` means replace all)
 - `assign`: assign a literal or templated value; `template` defaults to `true`
 - `assert`: fail if a variable is missing/empty, with an optional custom `message`
 - `set_url`: rewrite `input_url` using `value` (and optional `template`), keeping derived `input_host`/`input_path`/`input_query` in sync
 - `datetime`: write the current UTC datetime to `var`, using an optional `format` (default `%Y-%m-%d`)
 - `parse_date`: parse human dates from `input_var` into `output` using an optional `format` (default `%Y-%m-%d`); optional `month_names` for locale-specific month names bypasses `dateparser`
-- `json`: parse JSON and extract by path (`items[0].name`, `items[*].name`); scalar values (`int`/`float`/`bool`) are preserved, and invalid array access on non-lists resolves to `""`
+- `json`: parse JSON and extract by path (`items[0].name`, `items[*].name`, or the list-pluck path `items.name.first`); scalar values (`int`/`float`/`bool`) are preserved, and invalid array access on non-lists resolves to `""`
 - `output`: produce final output map
 
 ### URL rewriting
@@ -61,13 +61,14 @@ Adapter regexes are compiled with a conservative safety guard.
   nested repeated subpatterns such as `^(a+)+$`, which are a common source of
   catastrophic backtracking in Python's `re` engine. Possessive quantifiers
   (`a++`) and atomic groups (`(?>...)`) suppress backtracking and are accepted.
+- Repeated groups with clearly ambiguous alternatives, such as `(a|a)+` or
+  `(a|aa)+`, are rejected as well. The guard remains conservative and may reject
+  some patterns whose overlap is difficult to determine statically.
 - The guard is enforced during adapter load for bundle-defined adapters, and on
   first execution for step instances created directly in Python.
-- This is a heuristic safe-subset check, not a complete ReDoS analyser: it
-  targets the nested-quantifier shape and does not catch every backtracking
-  bomb (e.g. ambiguous alternation like `(a|a)+`). Keep adapter regexes simple
-  and treat third-party-sourced adapters as untrusted input unless you review
-  them.
+- This is a heuristic safe-subset check, not a complete ReDoS analyser. Keep
+  adapter regexes simple and treat third-party-sourced adapters as untrusted
+  input unless you review them.
 
 ### JSON extraction typing
 
@@ -78,6 +79,10 @@ lists.
 
 When a path applies `[index]` or `[*]` to a non-list value, the step returns an
 empty string rather than serializing the object at that path.
+
+When a typed list is used inside a partial template such as `"IDs=${ids}"`,
+its elements are stringified and joined with commas. An exact `${ids}` template
+value remains the original typed list.
 
 ### Datetime step timezone
 
@@ -90,10 +95,9 @@ trailing `+0000` for UTC.
 
 ## Installation
 
-Scraplet DSL supports Python 3.11, 3.12, and 3.13. The 3.11 floor is
-intentional: the loader uses the stdlib `tomllib` module. CI runs format,
-lint, tests, build, and installed-wheel smoke checks on all supported Python
-versions.
+Scraplet DSL supports Python 3.11 through 3.14. The 3.11 floor is intentional:
+the loader uses the stdlib `tomllib` module. CI runs format, lint, tests, build,
+and installed-wheel smoke checks on Python 3.11, 3.12, 3.13, and 3.14.
 
 ### From PyPI
 
@@ -133,10 +137,18 @@ result = ScriptEngine().resolve(adapter, url)
 print(result.output)
 ```
 
-These snippets use the default fetcher for brevity. Constructing
-`ScriptEngine()` without an `allow_domains` policy emits a warning; configure
-`HttpxFetcher(allow_domains=...)` for adapters or input URLs that are not fully
-trusted (see [Network Hardening](#network-hardening-httpxfetcher)).
+Pass an `on_step` callback to opt into execution tracing. The callback receives
+immutable `StepTrace` objects with the step type, input/output variable names,
+duration, errors, and step details. The same events are available as
+`result.trace`; tracing is disabled and `result.trace` is `None` when no callback
+is supplied. Fetch steps include response status/final URL, and select steps
+include their match count.
+
+These snippets use the default fetcher for brevity. When `ScriptEngine()`
+constructs its default `HttpxFetcher`, the fetcher warns that `allow_domains`
+is unset. Configure `HttpxFetcher(allow_domains=...)` for adapters or input URLs
+that are not fully trusted (see
+[Network Hardening](#network-hardening-httpxfetcher)).
 
 The in-memory bundle is a plain Python dict; its schema is described in
 [Adapter Schema](#adapter-schema-bundle-mode). A TOML file with the same
@@ -185,7 +197,7 @@ print(result.output)
 Top-level keys:
 
 - `schema_version`: must be integer `1` (`true`/`false` are rejected)
-- `adapters`: list of adapter definitions
+- `adapters`: list of up to 200 adapter definitions
 
 Adapter keys:
 
@@ -193,19 +205,26 @@ Adapter keys:
 - `priority`: integer priority (defaults to `100`); lower value wins when multiple adapters match, with adapter name as the deterministic alphabetical tie-breaker
 - `url_triggers.domains`: non-empty list of domains; each domain matches its exact host and any subdomain
 - `url_triggers.path_patterns`: optional list of valid regex filters matched against the URL path (compiled during load and rejected if they use blocked nested-repeat forms)
-- `steps`: ordered list of step tables
-- `headers`: optional table of HTTP headers attached to every `fetch` the adapter issues (validated as a `str -> str` map; values override the engine-level fetcher headers)
+- `steps`: ordered list of 1 to 50 step tables
+- `headers`: optional table of HTTP headers attached to every `fetch` the adapter issues (validated as a `str -> str` map; engine-level fetcher headers take precedence on conflicts)
 
 `ScriptEngine(headers=...)` sets default headers for its default
 `HttpxFetcher`; `HttpxFetcher(headers=...)` can be used when constructing a
-custom fetcher. Adapter headers override those defaults for their requests.
+custom fetcher. Those host-configured headers override adapter headers with the
+same case-insensitive name, preventing an adapter from replacing credentials.
 
 Selected numeric validation rules:
 
 - `fetch.retry`: integer from `0` through `10` (inclusive)
-- `fetch.retry_backoff`: number `>= 0` (defaults to `0.5`; retries sleep `retry_backoff * attempt_number` seconds)
-- `fetch.timeout`: number `> 0`; when omitted, the active fetcher's default is used (`HttpxFetcher` defaults to `20.0` seconds). This caps a single HTTP request and is separate from the adapter-wide resolution deadline (see [Resolution Deadline](#resolution-deadline)).
+- `fetch.retry_backoff`: finite number `>= 0` (defaults to `0.5`; retries sleep `retry_backoff * attempt_number` seconds)
+- `fetch.timeout`: finite number `> 0`; when omitted, the active fetcher's default is used (`HttpxFetcher` defaults to `20.0` seconds). This caps a single HTTP request and is further capped by the remaining adapter-wide resolution budget (see [Resolution Deadline](#resolution-deadline)).
 - `replace.count`: integer `>= 0`
+
+The loader validates structure, field types, numeric bounds, `select` options,
+and regex syntax/safety. Some conditional requirements are checked when a step
+runs: a `fetch` with neither `url` nor `url_var` fails at execution (specifying
+both is rejected during load), `select` requires `attr` when
+`extract = "attr"`, and `regex.mode` must be `search` or `findall`.
 
 ## Error Model
 
@@ -218,8 +237,8 @@ Runtime errors include adapter and step context through `ScriptEngine.resolve`.
 
 ## Resolution Deadline
 
-`ScriptEngine.resolve` accepts an optional `timeout=` keyword argument that
-sets a monotonic deadline for work that honors the resolution context:
+`ScriptEngine.resolve` accepts a `timeout=` keyword argument that sets a
+monotonic deadline for work that honors the resolution context:
 
 ```python
 result = engine.resolve(adapter, url, timeout=10.0)
@@ -231,18 +250,18 @@ When `timeout` is set, an internal monotonic deadline is propagated through
 - The engine checks the deadline before each step. Once control returns from a
   step after the deadline, the next operation aborts with an `ExecutionError`
   referencing the step that was skipped.
-- `FetchStep` checks the deadline before each fetch attempt and refuses to
-  start another attempt if no budget is left for its retry backoff. The
-  retry-backoff sleep is also capped to the remaining budget, so a slow or
-  wedged fetch cannot exhaust the budget while sleeping between retries. The
-  deadline does not interrupt an HTTP request that is already in progress;
-  use `fetch.timeout` to cap that individual request.
+- `FetchStep` checks the deadline before each fetch attempt, passes the smaller
+  of `fetch.timeout` and the remaining budget to the fetcher, and rejects a
+  result that returns after the deadline. It refuses to start another attempt
+  if no budget is left for its retry backoff, and the retry-backoff sleep is
+  also capped to the remaining budget. A custom fetcher must honor its timeout
+  argument to stop in-flight work promptly; a late result is never accepted.
 - A custom step that does not check the deadline can still run past it. Any
   subsequent step or retry will see the deadline already exceeded and abort.
 
-`timeout` must be `> 0` when given. The default (`None`) preserves the prior
-behavior — no deadline is propagated and `ExecutionContext.deadline` stays
-unset.
+`timeout` must be finite and `> 0` when given and defaults to 60 seconds so adapter work is
+bounded when callers omit it. Trusted callers can pass `None` explicitly to
+disable the deadline.
 
 ## Network Hardening (`HttpxFetcher`)
 
@@ -260,7 +279,8 @@ The default `HttpxFetcher` enforces a small security policy on every request:
   needs to access those address ranges. IP literals and hostnames are checked
   before any request is issued.
 - **Redirect cap.** Up to `max_redirects` (default `5`) redirects are followed.
-  Beyond that, the fetch fails with `httpx.HTTPError("too many redirects")`.
+  Beyond that, the fetch raises `httpx.HTTPError` with a message that includes
+  the configured cap (for example, `too many redirects (>5)`).
 - **Streaming size cap.** Requests are issued in streaming mode, and response
   bodies are read in chunks via `iter_bytes()`. The fetch is aborted as soon as
   more than `max_bytes` (default `2_000_000`) bytes are accumulated, so
@@ -294,11 +314,6 @@ Private-network blocking resolves hostnames before each request and redirect.
 This is a useful SSRF guard, but it is not a complete network sandbox; deploy
 network-level egress controls for high-risk untrusted adapter execution.
 
-If a `fetch` step omits `timeout`, the active fetcher's default is used. The
-default `HttpxFetcher` uses `20.0` seconds per request. This caps an individual
-HTTP request and is distinct from the adapter-wide resolution deadline passed
-to `ScriptEngine.resolve(timeout=...)` (see [Resolution Deadline](#resolution-deadline)).
-
 ## Development
 
 ```bash
@@ -309,8 +324,9 @@ poetry run pytest
 poetry build
 ```
 
-The CI workflow runs these checks across Python 3.11, 3.12, and 3.13, then
-installs the built wheel in a clean virtual environment for a smoke test.
+The CI workflow runs these checks on Python 3.11, 3.12, 3.13, and 3.14, then
+installs the built wheel in a clean virtual environment for a public-API and
+typing-marker smoke test.
 
 ## License
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as _datetime
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -12,7 +13,7 @@ from typing import Protocol
 from urllib.parse import urljoin, urlparse
 
 from .errors import ExecutionError, MissingDependencyError
-from .html import HtmlParser
+from .html import HtmlNode, HtmlParser
 from .http import Fetcher
 from .regex_utils import compile_safe_regex, parse_regex_flags
 from .types import Value
@@ -27,6 +28,8 @@ class ExecutionContext:
     headers: Mapping[str, str] = field(default_factory=dict)
     output: dict[str, Value] | None = None
     deadline: float | None = None
+    trace_details: dict[str, object] | None = None
+    html_selection_cache: dict[tuple[str, str, str], list[HtmlNode]] = field(default_factory=dict)
 
     def remaining(self) -> float | None:
         """Seconds left until the deadline, or None if no deadline is set.
@@ -68,10 +71,15 @@ class FetchStep:
     def __post_init__(self) -> None:
         if self.url and self.url_var:
             raise ExecutionError("FetchStep cannot specify both url and url_var")
+        if not math.isfinite(self.retry_backoff):
+            raise ExecutionError("FetchStep retry_backoff must be finite")
         if self.retry_backoff < 0:
             raise ExecutionError("FetchStep retry_backoff must be >= 0")
-        if self.timeout is not None and self.timeout <= 0:
-            raise ExecutionError("FetchStep timeout must be > 0")
+        if self.timeout is not None:
+            if not math.isfinite(self.timeout):
+                raise ExecutionError("FetchStep timeout must be finite")
+            if self.timeout <= 0:
+                raise ExecutionError("FetchStep timeout must be > 0")
 
     def execute(self, ctx: ExecutionContext) -> None:
         if self.url_var:
@@ -86,9 +94,17 @@ class FetchStep:
         attempts = max(1, self.retry + 1)
         for attempt in range(attempts):
             ctx.check_deadline()
+            fetch_timeout = self.timeout
+            remaining = ctx.remaining()
+            if remaining is not None:
+                if remaining <= 0:
+                    raise ExecutionError(
+                        f"FetchStep aborted: resolution deadline exceeded before attempt {attempt + 1}"
+                    )
+                if fetch_timeout is None or fetch_timeout > remaining:
+                    fetch_timeout = remaining
             try:
-                result = ctx.fetcher.fetch(url, timeout=self.timeout, headers=ctx.headers)
-                break
+                result = ctx.fetcher.fetch(url, timeout=fetch_timeout, headers=ctx.headers)
             except Exception as exc:
                 last_error = exc
                 if attempt < attempts - 1 and self.retry_backoff > 0:
@@ -103,6 +119,13 @@ class FetchStep:
                         if sleep_for > remaining:
                             sleep_for = remaining
                     time.sleep(sleep_for)
+            else:
+                # A custom fetcher may ignore the timeout argument, so reject a
+                # result that returns after the resolution deadline.
+                ctx.check_deadline()
+                if ctx.trace_details is not None:
+                    ctx.trace_details.update(status=result.status, final_url=result.final_url)
+                break
         else:
             raise ExecutionError(f"FetchStep failed after {attempts} attempts: {last_error}")
 
@@ -132,7 +155,13 @@ class SelectStep:
         html_value = ctx.variables.require(self.html_var)
         html_text = html_value if isinstance(html_value, str) else str(html_value)
         parser = ctx.get_parser()
-        nodes = parser.select(html_text, self.selector)
+        cache_key = (self.html_var, html_text, self.selector)
+        nodes = ctx.html_selection_cache.get(cache_key)
+        if nodes is None:
+            nodes = parser.select(html_text, self.selector)
+            ctx.html_selection_cache[cache_key] = nodes
+        if ctx.trace_details is not None:
+            ctx.trace_details["match_count"] = len(nodes)
         extracted: list[str] = []
         for node in nodes:
             if self.extract == "text":
@@ -178,24 +207,23 @@ class RegexStep:
                 ctx.variables.set(self.output, "")
                 return
             if self.group is None:
-                if match.re.groups:
-                    ctx.variables.set(self.output, match.group(1))
-                else:
-                    ctx.variables.set(self.output, match.group(0))
+                value = match.group(1) if match.re.groups else match.group(0)
             else:
-                ctx.variables.set(self.output, match.group(self.group))
+                value = match.group(self.group)
+            ctx.variables.set(self.output, "" if value is None else value)
         elif self.mode == "findall":
             if self.group is None:
                 matches = regex.findall(text)
                 extracted: list[str] = []
                 for item in matches:
-                    if isinstance(item, tuple) and item:
-                        extracted.append(str(item[0]))
-                    else:
-                        extracted.append(str(item))
+                    value = item[0] if isinstance(item, tuple) and item else item
+                    extracted.append("" if value is None else str(value))
                 ctx.variables.set(self.output, extracted)
             else:
-                extracted = [match.group(self.group) for match in regex.finditer(text)]
+                extracted = []
+                for match in regex.finditer(text):
+                    value = match.group(self.group)
+                    extracted.append("" if value is None else value)
                 ctx.variables.set(self.output, extracted)
         else:
             raise ExecutionError("RegexStep mode must be 'search' or 'findall'")
@@ -433,7 +461,7 @@ class JsonStep:
                     else:
                         return ""
                 elif key:
-                    return self._pluck_from_array(current, key)
+                    return self._pluck_from_array(current, key, remaining_path)
                 else:
                     return self._list_to_values(current)
             else:
@@ -464,11 +492,11 @@ class JsonStep:
             return json.dumps(data)
         return str(data)
 
-    def _pluck_from_array(self, arr: list[object], key: str) -> Value:
+    def _pluck_from_array(self, arr: list[object], key: str, remaining_path: str) -> Value:
         results: list[Value] = []
         for item in arr:
             if isinstance(item, dict) and key in item:
-                results.append(self._to_value(item[key]))
+                results.append(self._navigate(item[key], remaining_path))
         return results
 
     def _list_to_values(self, arr: list[object]) -> list[Value]:

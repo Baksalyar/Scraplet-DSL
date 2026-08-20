@@ -35,11 +35,47 @@ a quick pass for environment-specific or generated files.
 
 ## Verification
 
-Run the same checks used by CI before submitting a change:
+Run the local format, lint, test, and build checks before submitting a change:
 
 ```bash
 poetry run ruff format --check .
 poetry run ruff check .
 poetry run pytest
 poetry build
+```
+
+The default pytest run reports branch coverage and enforces the current 83.99%
+baseline. CI runs the test suite on Python 3.11, 3.12, 3.13, and 3.14, and
+enforces coverage once on Python 3.13. It also installs the built wheel in a
+clean virtual environment and verifies the public import surface, the packaged
+`py.typed` marker, bundle loading, and a minimal resolve.
+
+Performance benchmarks are opt-in and run separately from the default suite:
+
+```bash
+poetry run pytest -m benchmark --no-cov
+```
+
+CI runs these benchmarks on Python 3.13 as an informational, non-gating job.
+
+## Local Profiling
+
+Use the integration suite as a representative resolve workload and inspect
+cumulative time with the standard-library profiler:
+
+```bash
+poetry run python -m cProfile -s cumulative -m pytest tests/test_scraplet_dsl_integration.py -q --no-cov
+```
+
+To investigate import-time regressions separately, print the import timing
+tree without running the test suite:
+
+```bash
+poetry run python -X importtime -c "import scraplet_dsl"
+```
+
+For a focused HTML-selection measurement, use the opt-in benchmark suite:
+
+```bash
+poetry run pytest -m benchmark --no-cov tests/test_benchmarks.py -k html_select
 ```
