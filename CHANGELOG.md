@@ -10,8 +10,21 @@ This project keeps a simple human-written changelog.
 - Every release should record user-visible changes here, especially breaking
   ones.
 
-## Unreleased
+## [0.1.3] - 2026-12-05
 
+- Widened the `httpx` requirement to `>=0.27.0,<0.30.0` so consumers can move to
+  httpx 0.28 and 0.29. No API or adapter-schema changes.
+
+## [0.1.2] - 2026-08-21
+
+- Added opt-in per-step execution tracing through `ScriptEngine.resolve` and
+  `ResolutionResult.trace`.
+- Cached repeated HTML selections for the duration of one resolution.
+- Hardened regex safety checks to reject clearly ambiguous repeated
+  alternatives in addition to nested repeated subpatterns.
+- Continued JSON navigation after list plucks, including nested object fields.
+- Typed list values in partial templates are now stringified element by element,
+  while exact variable templates preserve the original list.
 - Explicitly injected falsey fetchers are now preserved, matching the existing
   `None`-only handling for injected HTML parsers.
 - Non-finite fetch backoff, fetch timeout, and resolution timeout values are now
@@ -20,6 +33,8 @@ This project keeps a simple human-written changelog.
   of leaking `None` into variables or `findall` results.
 - `ScriptEngine.resolve` now applies a 60-second overall timeout by default;
   pass `timeout=None` explicitly to disable the deadline.
+- Fetch attempts are bounded by the remaining resolution deadline, and late
+  results from custom fetchers are rejected.
 - Host-configured `HttpxFetcher` headers now take precedence over conflicting
   adapter headers, including header names that differ only in case.
 - Adapter loading now rejects bundles or directories with more than 200
